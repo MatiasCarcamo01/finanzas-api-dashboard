@@ -90,21 +90,31 @@ def get_precios(ticker: str, desde: date | None) -> pd.DataFrame:
 
 
 # --- Gráficos -----------------------------------------------------------------------
-def barras_horizontales(df: pd.DataFrame, x: str, y: str, titulo: str) -> go.Figure:
-    """Barras horizontales: verde si el valor es positivo y rojo si es negativo.
+def barras_horizontales(
+    df: pd.DataFrame, x: str, y: str, titulo: str, colorear_signo: bool = True
+) -> go.Figure:
+    """Barras horizontales; el DataFrame debe venir ordenado (la primera fila queda arriba).
 
-    El DataFrame debe venir ordenado de mayor a menor (la primera fila queda arriba).
+    Con colorear_signo=True: verde si es positivo y rojo si es negativo.
+    Con colorear_signo=False: un solo color neutro (para volatilidad, por ejemplo).
     """
+    if colorear_signo:
+        colores = [GREEN if v >= 0 else RED for v in df[x]]
+        formato = "{:+.2f}%"
+    else:
+        colores = [BLUE] * len(df)
+        formato = "{:.2f}%"
+
     fig = go.Figure(
         go.Bar(
             x=df[x],
             y=df[y],
             orientation="h",
-            marker_color=[GREEN if v >= 0 else RED for v in df[x]],
-            text=[f"{v:+.2f}%" for v in df[x]],
+            marker_color=colores,
+            text=[formato.format(v) for v in df[x]],
             textposition="outside",
             cliponaxis=False,
-            hovertemplate="%{y}: %{x:+.2f}%<extra></extra>",
+            hovertemplate="%{y}: %{x:.2f}%<extra></extra>",
         )
     )
     fig.add_vline(x=0, line_width=1, line_color="gray")
@@ -297,6 +307,193 @@ def render_detalle() -> None:
         )
 
 
+# --- Series de varios activos ------------------------------------------------------
+def cargar_series(activos: pd.DataFrame, tickers: list[str], desde: date | None) -> pd.DataFrame:
+    """Precios de varios activos en un solo DataFrame largo (con la columna 'nombre')."""
+    nombres = dict(zip(activos["ticker"], activos["nombre"]))
+    partes = []
+    for ticker in tickers:
+        df = get_precios(ticker, desde)
+        if not df.empty:
+            df["nombre"] = nombres[ticker]
+            partes.append(df)
+    return pd.concat(partes, ignore_index=True) if partes else pd.DataFrame()
+
+
+# --- Pestaña 3: Comparador (base 100) ---------------------------------------------------
+def render_comparador() -> None:
+    activos = get_activos()
+    if activos.empty:
+        st.warning("No hay activos disponibles.")
+        return
+
+    etiquetas = {f"{a.nombre} ({a.ticker})": a.ticker for a in activos.itertuples()}
+    # Por defecto: el primer activo de cada categoría, para ver contrastes.
+    por_categoria = activos.drop_duplicates("categoria")
+    por_defecto = [f"{a.nombre} ({a.ticker})" for a in por_categoria.itertuples()]
+
+    col_a, col_b = st.columns([3, 2])
+    elegidos = col_a.multiselect(
+        "Activos a comparar", list(etiquetas), default=por_defecto, max_selections=6
+    )
+    periodo = col_b.radio("Período", list(PERIODOS), index=1, horizontal=True, key="periodo_comp")
+
+    if len(elegidos) < 2:
+        st.info("Elige al menos dos activos para compararlos.")
+        return
+
+    dias = PERIODOS[periodo]
+    desde = date.today() - timedelta(days=dias) if dias else None
+    with st.spinner("Cargando series..."):
+        datos = cargar_series(activos, [etiquetas[e] for e in elegidos], desde)
+
+    if datos.empty or datos.groupby("ticker").size().min() < 3:
+        st.warning("No hay suficientes datos en el período elegido.")
+        return
+
+    # Todas las series parten de 100 en la misma fecha: el primer día con dato de todos.
+    inicio = datos.groupby("ticker")["fecha"].min().max()
+    datos = datos[datos["fecha"] >= inicio].sort_values(["ticker", "fecha"]).copy()
+    datos["base100"] = datos["cierre"] / datos.groupby("ticker")["cierre"].transform("first") * 100
+
+    fig = px.line(
+        datos, x="fecha", y="base100", color="nombre",
+        title=f"Rendimiento relativo (base 100 el {inicio:%Y-%m-%d})",
+    )
+    fig.add_hline(y=100, line_dash="dot", line_color="gray")
+    fig.update_layout(
+        hovermode="x unified", height=480, legend_title=None,
+        xaxis_title=None, yaxis_title="Índice (base 100)",
+        margin=dict(l=10, r=10, t=60, b=10),
+    )
+    st.plotly_chart(fig, width="stretch")
+
+    # Métricas del período (el primer día de cada serie queda fuera de las estadísticas
+    # diarias, porque su retorno pertenece a un día anterior al período).
+    base = datos.groupby("nombre")["cierre"].agg(["first", "last"])
+    retorno = ((base["last"] / base["first"] - 1) * 100).rename("retorno_pct")
+    diarios = datos[datos.groupby("ticker").cumcount() > 0].groupby("nombre")["retorno_diario_pct"]
+    tabla = (
+        pd.concat(
+            [retorno, diarios.std().rename("volatilidad"),
+             diarios.max().rename("mejor_dia"), diarios.min().rename("peor_dia")],
+            axis=1,
+        )
+        .rename_axis("nombre")
+        .reset_index()
+    )
+
+    col1, col2 = st.columns(2)
+    with col1:
+        st.plotly_chart(
+            barras_horizontales(
+                tabla.sort_values("retorno_pct", ascending=False),
+                "retorno_pct", "nombre", "Retorno en el período (%)",
+            ),
+            width="stretch",
+        )
+    with col2:
+        st.markdown("**Resumen del período**")
+        st.dataframe(
+            tabla.rename(columns={
+                "nombre": "Activo", "retorno_pct": "Retorno (%)",
+                "volatilidad": "Volatilidad diaria (%)",
+                "mejor_dia": "Mejor día (%)", "peor_dia": "Peor día (%)",
+            }).round(2),
+            hide_index=True,
+            width="stretch",
+        )
+        st.caption("Volatilidad diaria = desviación estándar de los retornos diarios del período.")
+
+
+# --- Pestaña 4: Riesgo -------------------------------------------------------------------
+def render_riesgo() -> None:
+    activos = get_activos()
+    if activos.empty:
+        st.warning("No hay activos disponibles.")
+        return
+
+    periodos_riesgo = {k: PERIODOS[k] for k in ("3M", "6M", "1A", "Todo")}
+    periodo = st.radio("Período", list(periodos_riesgo), horizontal=True, key="periodo_riesgo")
+    dias = periodos_riesgo[periodo]
+    desde = date.today() - timedelta(days=dias) if dias else None
+
+    with st.spinner("Cargando series..."):
+        datos = cargar_series(activos, list(activos["ticker"]), desde)
+    if datos.empty:
+        st.warning("No hay datos en el período elegido.")
+        return
+
+    datos = datos.sort_values(["ticker", "fecha"]).reset_index(drop=True)
+    # Drawdown: caída porcentual desde el máximo previo dentro del período.
+    datos["drawdown_pct"] = (datos["cierre"] / datos.groupby("ticker")["cierre"].cummax() - 1) * 100
+
+    vol = datos.groupby("nombre")["volatilidad_30d"].last().dropna().sort_values(ascending=False)
+    dd_max = datos.groupby("nombre")["drawdown_pct"].min().sort_values()
+
+    # Correlaciones: solo días en que TODOS los activos tienen precio.
+    cierres = datos.pivot(index="fecha", columns="nombre", values="cierre").dropna()
+    retornos = cierres.pct_change(fill_method=None).dropna()
+    corr = retornos.corr() if cierres.shape[1] >= 2 and len(retornos) >= 20 else None
+
+    # Tarjetas
+    c1, c2, c3 = st.columns(3)
+    if not vol.empty:
+        c1.metric("Más volátil (30 días)", vol.index[0], f"{vol.iloc[0]:.2f}% diario", delta_color="off")
+    c2.metric("Mayor caída del período", dd_max.index[0], f"{dd_max.iloc[0]:.1f}%")
+    if corr is not None:
+        pares = corr.stack()
+        # Quita la diagonal y los pares repetidos (A-B y B-A).
+        pares = pares[pares.index.get_level_values(0) < pares.index.get_level_values(1)]
+        a, b = pares.idxmax()
+        c3.metric("Par más correlacionado", f"{a} / {b}", f"{pares.max():.2f}", delta_color="off")
+
+    col_a, col_b = st.columns(2)
+    with col_a:
+        if vol.empty:
+            st.info("Aún no hay historia suficiente para la volatilidad de 30 días.")
+        else:
+            st.plotly_chart(
+                barras_horizontales(
+                    vol.reset_index(), "volatilidad_30d", "nombre",
+                    "Volatilidad de 30 días (% diario)", colorear_signo=False,
+                ),
+                width="stretch",
+            )
+    with col_b:
+        st.plotly_chart(
+            barras_horizontales(
+                dd_max.reset_index(), "drawdown_pct", "nombre", "Caída máxima desde el máximo (%)"
+            ),
+            width="stretch",
+        )
+
+    fig_dd = px.line(
+        datos, x="fecha", y="drawdown_pct", color="nombre",
+        title="Caída desde el máximo a lo largo del tiempo (haz clic en la leyenda para ocultar activos)",
+    )
+    fig_dd.update_yaxes(ticksuffix="%")
+    fig_dd.update_layout(
+        hovermode="x unified", height=420, legend_title=None,
+        xaxis_title=None, yaxis_title=None, margin=dict(l=10, r=10, t=60, b=10),
+    )
+    st.plotly_chart(fig_dd, width="stretch")
+
+    if corr is None:
+        st.info("No hay suficientes días en común para calcular correlaciones.")
+    else:
+        fig_corr = px.imshow(
+            corr, text_auto=".2f", color_continuous_scale="RdBu", zmin=-1, zmax=1,
+            aspect="auto", title=f"Correlación de retornos diarios ({len(retornos)} días en común)",
+        )
+        fig_corr.update_layout(height=520, margin=dict(l=10, r=10, t=60, b=10))
+        st.plotly_chart(fig_corr, width="stretch")
+        st.caption(
+            "Azul = se mueven en la misma dirección; rojo = en direcciones opuestas; "
+            "cerca de 0 = sin relación clara. Correlación no implica causalidad."
+        )
+
+
 # --- Página principal ------------------------------------------------------------------
 st.title("📈 Monitor Financiero")
 st.caption(
@@ -314,11 +511,17 @@ with st.sidebar:
         "en caché; usa el botón para forzar una actualización."
     )
 
-tab_resumen, tab_detalle = st.tabs(["📊 Resumen", "🔎 Detalle del activo"])
+tab_resumen, tab_detalle, tab_comparador, tab_riesgo = st.tabs(
+    ["📊 Resumen", "🔎 Detalle del activo", "⚖️ Comparador", "🛡️ Riesgo"]
+)
 with tab_resumen:
     render_resumen()
 with tab_detalle:
     render_detalle()
+with tab_comparador:
+    render_comparador()
+with tab_riesgo:
+    render_riesgo()
 
 st.divider()
 st.caption("Información con fines educativos e informativos. No constituye asesoría financiera.")

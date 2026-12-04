@@ -5,6 +5,7 @@ arquitectura queda desacoplada: PostgreSQL -> API -> Dashboard.
 """
 
 import os
+import time
 from datetime import date, timedelta
 from urllib.parse import quote
 
@@ -69,6 +70,23 @@ def fetch(path: str, params: dict | None = None):
     except requests.exceptions.HTTPError as exc:
         st.error(f"La API respondió con un error ({exc.response.status_code}).")
     st.stop()
+
+
+@st.cache_data(ttl=600, show_spinner="Despertando la API (puede tardar cerca de un minuto)...")
+def despertar_api() -> bool:
+    """Despierta la API gratuita (se apaga tras 15 minutos sin tráfico).
+
+    Llama al endpoint ligero /health/live con reintentos. Devuelve True si la API
+    respondió. Si ya estaba despierta, tarda menos de un segundo; el resultado se
+    guarda 10 minutos en caché, así que el mensaje solo aparece cuando hace falta.
+    """
+    for _ in range(3):
+        try:
+            requests.get(f"{API_URL}/health/live", timeout=40).raise_for_status()
+            return True
+        except requests.exceptions.RequestException:
+            time.sleep(5)
+    return False
 
 
 def get_activos() -> pd.DataFrame:
@@ -500,6 +518,8 @@ st.caption(
     "Acciones, índices, criptomonedas y divisas · "
     "Yahoo Finance → pipeline ETL → PostgreSQL → API → dashboard"
 )
+
+despertar_api()
 
 with st.sidebar:
     st.header("Opciones")

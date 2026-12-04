@@ -91,3 +91,9 @@ def health():
         logger.exception("Health check: la base de datos no responde")
         return JSONResponse(status_code=503, content={"status": "degraded", "database": "error"})
     return HealthOut(status="ok", database="ok")
+
+
+@app.get("/health/live", tags=["Sistema"], summary="La API responde (sin consultar la base)")
+def health_live():
+    """Chequeo ligero para la plataforma de despliegue: no abre conexión a PostgreSQL."""
+    return {"status": "ok"}

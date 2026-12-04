@@ -159,6 +159,13 @@ def client() -> TestClient:
 
 
 # --- /health ---------------------------------------------------------------------
+def test_health_live_no_consulta_la_base(monkeypatch):
+    monkeypatch.setattr(main_module, "engine", BrokenEngine())
+    response = TestClient(app).get("/health/live")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
 def test_health_ok(monkeypatch):
     monkeypatch.setattr(main_module, "engine", FakeEngine())
     response = TestClient(app).get("/health")
